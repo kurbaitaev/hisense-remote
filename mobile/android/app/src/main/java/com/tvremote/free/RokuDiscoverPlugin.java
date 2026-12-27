@@ -27,11 +27,15 @@ import java.util.Collections;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -66,39 +70,57 @@ public class RokuDiscoverPlugin extends Plugin {
                 ExecutorService side = Executors.newCachedThreadPool();
                 try {
                     // SSDP and the subnet HTTP sweep run at the same time. quick (default):
-                    // once SSDP has answered and gone quiet for 0.5 s, don't wait for the
-                    // sweep. quick=false waits for both (catches late or SSDP-silent TVs).
+                    // once SSDP has answered and gone quiet for 0.5 s, resolve with what it
+                    // has; listening and the sweep carry on, and any TV found later is sent
+                    // as a "tvFound" event. quick=false waits for both before resolving.
                     boolean quick = call.getBoolean("quick", true);
+                    CountDownLatch settled = new CountDownLatch(1);
+                    AtomicReference<List<JSObject>> early = new AtomicReference<>();
                     Future<List<JSObject>> sweep = side.submit(() -> subnetScan());
-                    List<JSObject> ssdp = ssdpDiscover(3500, quick);
-                    List<JSObject> swept = new ArrayList<>();
-                    if (ssdp.isEmpty() || !quick) {
-                        swept = sweep.get(15, TimeUnit.SECONDS);
-                    } else if (sweep.isDone()) {
-                        swept = sweep.get();
+                    Future<List<JSObject>> ssdp = side.submit(() -> {
+                        try {
+                            return ssdpDiscover(3500, quick ? found -> {
+                                early.set(found);
+                                settled.countDown();
+                            } : null);
+                        } finally {
+                            settled.countDown();
+                        }
+                    });
+                    settled.await(10, TimeUnit.SECONDS);
+                    List<JSObject> quickHits = early.get();
+
+                    List<JSObject> first;
+                    if (quickHits == null || quickHits.isEmpty()) {
+                        first = merge(ssdp.get(10, TimeUnit.SECONDS), sweep.get(15, TimeUnit.SECONDS));
+                        quickHits = null;
+                    } else {
+                        first = merge(quickHits, sweep.isDone() ? sweep.get() : new ArrayList<>());
                     }
-                    Map<String, JSObject> byIp = new LinkedHashMap<>();
-                    for (JSObject t : ssdp) {
-                        byIp.put(t.getString("ip"), t);
-                    }
-                    for (JSObject t : swept) {
-                        byIp.putIfAbsent(t.getString("ip"), t);
-                    }
-                    // The sweep already read each TV's name; only SSDP hits need it, all at once.
-                    List<Future<?>> names = new ArrayList<>();
-                    for (JSObject t : byIp.values()) {
-                        if ("http".equals(t.getString("via"))) continue;
-                        names.add(side.submit(() -> {
-                            String name = fetchName(t.getString("ip"));
-                            if (name != null) t.put("name", name);
-                        }));
-                    }
-                    for (Future<?> f : names) f.get(5, TimeUnit.SECONDS);
+                    withNames(side, first);
                     JSArray arr = new JSArray();
-                    for (JSObject t : byIp.values()) arr.put(t);
+                    Set<String> known = new HashSet<>();
+                    for (JSObject t : first) {
+                        arr.put(t);
+                        known.add(t.getString("ip"));
+                    }
                     JSObject ret = new JSObject();
                     ret.put("tvs", arr);
                     call.resolve(ret);
+
+                    if (quickHits != null) {
+                        // Background: everything SSDP and the sweep found after we resolved.
+                        try {
+                            List<JSObject> late = new ArrayList<>();
+                            for (JSObject t : merge(ssdp.get(10, TimeUnit.SECONDS), sweep.get(15, TimeUnit.SECONDS))) {
+                                if (!known.contains(t.getString("ip"))) late.add(t);
+                            }
+                            withNames(side, late);
+                            for (JSObject t : late) notifyListeners("tvFound", t);
+                        } catch (Exception e) {
+                            Log.w(TAG, "late scan results failed", e);
+                        }
+                    }
                 } catch (Exception e) {
                     Log.e(TAG, "scan failed", e);
                     call.reject("scan failed: " + e.getMessage());
@@ -127,14 +149,43 @@ public class RokuDiscoverPlugin extends Plugin {
         });
     }
 
-    private List<JSObject> ssdpDiscover(int timeoutMs, boolean stopEarly) {
+    private interface Settled {
+        void on(List<JSObject> found);
+    }
+
+    /** SSDP items win over sweep items for the same IP. */
+    private static List<JSObject> merge(List<JSObject> ssdp, List<JSObject> swept) {
+        Map<String, JSObject> byIp = new LinkedHashMap<>();
+        for (JSObject t : ssdp) byIp.put(t.getString("ip"), t);
+        for (JSObject t : swept) byIp.putIfAbsent(t.getString("ip"), t);
+        return new ArrayList<>(byIp.values());
+    }
+
+    /** The sweep already read each TV's name; only SSDP hits need it, all at once. */
+    private void withNames(ExecutorService side, List<JSObject> tvs) throws Exception {
+        List<Future<?>> names = new ArrayList<>();
+        for (JSObject t : tvs) {
+            if ("http".equals(t.getString("via"))) continue;
+            names.add(side.submit(() -> {
+                String name = fetchName(t.getString("ip"));
+                if (name != null) t.put("name", name);
+            }));
+        }
+        for (Future<?> f : names) f.get(5, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Listens until the deadline. When onSettled is set, it gets the TVs found so far
+     * once SSDP has answered and gone quiet for 0.5 s (at least 0.6 s in).
+     */
+    private List<JSObject> ssdpDiscover(int timeoutMs, Settled onSettled) {
         List<JSObject> found = new ArrayList<>();
         try {
             DatagramSocket socket = new DatagramSocket(null);
             socket.setReuseAddress(true);
             socket.bind(new InetSocketAddress(0));
             // Short receive timeout when stopping early, so the quiet check runs often.
-            socket.setSoTimeout(stopEarly ? 100 : 300);
+            socket.setSoTimeout(onSettled != null ? 100 : 300);
             socket.setBroadcast(true);
 
             byte[] data = MSEARCH.getBytes(StandardCharsets.UTF_8);
@@ -145,10 +196,15 @@ public class RokuDiscoverPlugin extends Plugin {
             byte[] buf = new byte[16384];
             long start = System.currentTimeMillis();
             long lastNewAt = start;
+            boolean didSettle = false;
 
             while (System.currentTimeMillis() < deadline) {
                 long now = System.currentTimeMillis();
-                if (stopEarly && !found.isEmpty() && now - lastNewAt >= 500 && now - start >= 600) break;
+                if (onSettled != null && !didSettle && !found.isEmpty()
+                        && now - lastNewAt >= 500 && now - start >= 600) {
+                    didSettle = true;
+                    onSettled.on(new ArrayList<>(found));
+                }
                 if (System.currentTimeMillis() >= nextResend) {
                     for (int i = 0; i < 2; i++) {
                         socket.send(new DatagramPacket(data, data.length, group, 1900));

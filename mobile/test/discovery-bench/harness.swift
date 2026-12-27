@@ -37,12 +37,14 @@ func fetchName(ip: String, timeout: TimeInterval = 0.6) -> String? {
     return result
 }
 
-/// shouldStop(found, lastNewAt) lets the new version end the listen early. Old passes nil.
-func ssdpDiscover(timeout: TimeInterval, shouldStop: (([[String: String]], Date) -> Bool)? = nil) -> [[String: String]] {
+/// settle(found, lastNewAt): when it first says yes, onSettled gets the TVs so far (new version);
+/// listening still runs to the deadline. Old passes nil.
+func ssdpDiscover(timeout: TimeInterval, settle: (([[String: String]], Date) -> Bool)? = nil,
+                  onSettled: (([[String: String]]) -> Void)? = nil) -> [[String: String]] {
     var found: [[String: String]] = []; var seen = Set<String>()
     let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); guard sock >= 0 else { return [] }
     defer { close(sock) }
-    var tv = timeval(tv_sec: 0, tv_usec: shouldStop == nil ? 300_000 : 100_000)
+    var tv = timeval(tv_sec: 0, tv_usec: settle == nil ? 300_000 : 100_000)
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout.size(ofValue: tv)))
     let msearch = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: roku:ecp\r\n\r\n"
     func sendMSearch() {
@@ -56,9 +58,10 @@ func ssdpDiscover(timeout: TimeInterval, shouldStop: (([[String: String]], Date)
     let deadline = Date().addingTimeInterval(timeout)
     var nextResend = Date().addingTimeInterval(1.0)
     var lastNew = Date()
+    var didSettle = false
     var buf = [UInt8](repeating: 0, count: 16384)
     while Date() < deadline {
-        if let shouldStop, shouldStop(found, lastNew) { break }
+        if !didSettle, let settle, settle(found, lastNew) { didSettle = true; onSettled?(found) }
         if Date() >= nextResend { sendMSearch(); nextResend = Date().addingTimeInterval(1.0) }
         let n = recv(sock, &buf, buf.count, 0)
         if n <= 0 { continue }
@@ -106,36 +109,61 @@ func scanOld() -> [[String: String]] {
     return tvs
 }
 
-// ---- proposed scan(): SSDP and subnet at the same time. As soon as SSDP has answered and gone quiet
-// (no new TV for 0.6 s, and at least 1.0 s since start) return without waiting for the subnet sweep.
-// If SSDP stays silent (multicast blocked), wait for the sweep, which has been running all along.
-// Names: only fetched for SSDP hits (the sweep already has them), all at once.
-func scanNew() -> [[String: String]] {
-    let start = Date()
-    let lock = NSLock()
+// ---- proposed scan() (mirrors RokuDiscoverPlugin.scan in this PR): SSDP and the sweep run at the same time.
+// Resolve once SSDP has answered and gone quiet (no new TV for `quiet` s, at least `minWait` s in);
+// keep listening + sweeping in the background and report later TVs as "tvFound" events.
+// If SSDP stays silent (multicast blocked), wait for the sweep. Names only for SSDP hits, all at once.
+func merge(_ a: [[String: String]], _ b: [[String: String]]) -> [[String: String]] {
     var byIp: [String: [String: String]] = [:]
-    let subnetDone = DispatchSemaphore(value: 0)
-    DispatchQueue.global(qos: .userInitiated).async {
-        let items = subnetScan(timeoutPerHost: 0.35)
-        lock.lock(); for item in items { if let ip = item["ip"], byIp[ip] == nil { byIp[ip] = item } }; lock.unlock()
-        subnetDone.signal()
-    }
-    let ssdp = ssdpDiscover(timeout: 3.5) { found, lastNew in
-        !found.isEmpty && Date().timeIntervalSince(lastNew) >= quiet && Date().timeIntervalSince(start) >= minWait
-    }
-    if ssdp.isEmpty { subnetDone.wait() }
-    lock.lock(); for item in ssdp { if let ip = item["ip"] { byIp[ip] = item } }; let snapshot = Array(byIp.values); lock.unlock()
-    var tvs = snapshot
-    DispatchQueue.concurrentPerform(iterations: tvs.count) { i in
-        guard snapshot[i]["via"] == "ssdp" else { return }
-        let name = fetchName(ip: snapshot[i]["ip"] ?? "", timeout: 0.7)
+    for i in a { byIp[i["ip"]!] = i }
+    for i in b where byIp[i["ip"]!] == nil { byIp[i["ip"]!] = i }
+    return Array(byIp.values)
+}
+func withNames(_ found: [[String: String]]) -> [[String: String]] {
+    let lock = NSLock(); var tvs = found
+    DispatchQueue.concurrentPerform(iterations: found.count) { i in
+        let name: String? = found[i]["via"] == "http" ? nil : fetchName(ip: found[i]["ip"]!, timeout: 0.7)
         lock.lock(); if let name { tvs[i]["name"] = name }; lock.unlock()
     }
-    tvs.sort { ($0["ip"] ?? "") < ($1["ip"] ?? "") }
+    return tvs.sorted { $0["ip"]! < $1["ip"]! }
+}
+func label(_ tvs: [[String: String]]) -> String { tvs.map { "\($0["ip"]!.split(separator: ":").last!)=\($0["name"]!)" }.joined(separator: ",") }
+func scanNew(t0: Date) -> [[String: String]] {
+    let start = Date(), lock = NSLock()
+    var swept: [[String: String]] = [], ssdpAll: [[String: String]] = [], early: [[String: String]]?, sweepFinished = false
+    let sweepDone = DispatchSemaphore(value: 0), ssdpDone = DispatchSemaphore(value: 0), settled = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        let items = subnetScan(timeoutPerHost: 0.35)
+        lock.lock(); swept = items; sweepFinished = true; lock.unlock(); sweepDone.signal()
+    }
+    DispatchQueue.global().async {
+        let all = ssdpDiscover(timeout: 3.5, settle: { found, lastNew in
+            !found.isEmpty && Date().timeIntervalSince(lastNew) >= quiet && Date().timeIntervalSince(start) >= minWait
+        }, onSettled: { found in lock.lock(); early = found; lock.unlock(); settled.signal() })
+        lock.lock(); ssdpAll = all; lock.unlock(); ssdpDone.signal(); settled.signal()
+    }
+    settled.wait()
+    lock.lock(); let quickHits = early ?? []; lock.unlock()
+    var first: [[String: String]]
+    if quickHits.isEmpty { ssdpDone.wait(); sweepDone.wait(); lock.lock(); first = merge(ssdpAll, swept); lock.unlock() }
+    else { lock.lock(); first = merge(quickHits, sweepFinished ? swept : []); lock.unlock() }
+    let tvs = withNames(first)
+    print(String(format: "new %.2fs %@", Date().timeIntervalSince(t0), label(tvs)))   // = call.resolve
+    if !quickHits.isEmpty {
+        ssdpDone.wait(); sweepDone.wait()
+        let known = Set(tvs.map { $0["ip"]! })
+        lock.lock(); let all = merge(ssdpAll, swept); lock.unlock()
+        for tv in withNames(all.filter { !known.contains($0["ip"]!) }) {
+            print(String(format: "    +tvFound event at %.2fs %@", Date().timeIntervalSince(t0), label([tv])))
+        }
+    }
     return tvs
 }
 
 let t0 = Date()
-let tvs = mode == "old" ? scanOld() : scanNew()
-let dt = Date().timeIntervalSince(t0)
-print(String(format: "%@ %.2fs %@", mode, dt, tvs.map { "\($0["ip"]!.split(separator: ":").last!)=\($0["name"]!)" }.joined(separator: ",")))
+if mode == "old" {
+    let tvs = scanOld()
+    print(String(format: "old %.2fs %@", Date().timeIntervalSince(t0), label(tvs)))
+} else {
+    _ = scanNew(t0: t0)
+}

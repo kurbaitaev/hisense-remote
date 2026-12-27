@@ -24,8 +24,10 @@ public class RokuDiscoverPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Network scan: SSDP and the subnet HTTP sweep run at the same time.
     /// quick (default): once SSDP has answered and no new TV has answered for
-    /// 0.5 s, return without waiting for the sweep (about 0.7 s instead of 6 s).
-    /// quick=false: wait for both, to catch a TV that answers SSDP late or not at all.
+    /// 0.5 s, resolve with what it has (about 0.7 s instead of 6 s). Listening
+    /// and the sweep carry on in the background; any TV they find later is sent
+    /// as a "tvFound" event, so a slow second TV is not lost.
+    /// quick=false: wait for both before resolving.
     /// If SSDP stays silent (multicast blocked), the sweep result is used either way.
     @objc func scan(_ call: CAPPluginCall) {
         let quick = call.getBool("quick") ?? true
@@ -33,46 +35,84 @@ public class RokuDiscoverPlugin: CAPPlugin, CAPBridgedPlugin {
             let start = Date()
             let lock = NSLock()
             var swept: [[String: String]] = []
+            var ssdpAll: [[String: String]] = []
+            var early: [[String: String]]?
+            var sweepFinished = false
             let sweepDone = DispatchSemaphore(value: 0)
+            let ssdpDone = DispatchSemaphore(value: 0)
+            let settled = DispatchSemaphore(value: 0)
 
             // HTTP subnet sweep (multicast can miss on some routers), in parallel with SSDP
             DispatchQueue.global(qos: .userInitiated).async {
                 let items = Self.subnetScan(timeoutPerHost: 0.35)
-                lock.lock(); swept = items; lock.unlock()
+                lock.lock(); swept = items; sweepFinished = true; lock.unlock()
                 sweepDone.signal()
             }
 
-            // SSDP — how Roam / official apps find Rokus
-            let ssdp = Self.ssdpDiscover(timeout: 3.5, stopEarly: quick ? { found, lastNewAt in
-                !found.isEmpty
-                    && Date().timeIntervalSince(lastNewAt) >= 0.5
-                    && Date().timeIntervalSince(start) >= 0.6
-            } : nil)
-            if ssdp.isEmpty || !quick { sweepDone.wait() }
-
-            var byIp: [String: [String: String]] = [:]
-            for item in ssdp { if let ip = item["ip"] { byIp[ip] = item } }
-            lock.lock()
-            for item in swept { if let ip = item["ip"], byIp[ip] == nil { byIp[ip] = item } }
-            lock.unlock()
-
-            // The sweep already read each TV's name; only SSDP hits need it, all at once.
-            let found = Array(byIp.values)
-            var tvs = found
-            DispatchQueue.concurrentPerform(iterations: found.count) { i in
-                let ip = found[i]["ip"] ?? ""
-                let name: String? = found[i]["via"] == "http" ? nil : Self.fetchName(ip: ip, timeout: 0.7)
-                lock.lock()
-                if let name {
-                    tvs[i]["name"] = name
-                } else if (tvs[i]["name"] ?? "").isEmpty {
-                    tvs[i]["name"] = "Roku TV"
-                }
-                lock.unlock()
+            // SSDP — how Roam / official apps find Rokus. Listens the full 3.5 s;
+            // in quick mode it reports early once the answers have gone quiet.
+            DispatchQueue.global(qos: .userInitiated).async {
+                let all = Self.ssdpDiscover(timeout: 3.5, settle: quick ? { found, lastNewAt in
+                    !found.isEmpty
+                        && Date().timeIntervalSince(lastNewAt) >= 0.5
+                        && Date().timeIntervalSince(start) >= 0.6
+                } : nil, onSettled: { found in
+                    lock.lock(); early = found; lock.unlock()
+                    settled.signal()
+                })
+                lock.lock(); ssdpAll = all; lock.unlock()
+                ssdpDone.signal()
+                settled.signal()
             }
-            tvs.sort { ($0["ip"] ?? "") < ($1["ip"] ?? "") }
+
+            settled.wait()
+            lock.lock(); let quickHits = early ?? []; lock.unlock()
+
+            var first: [[String: String]]
+            if quickHits.isEmpty {
+                ssdpDone.wait(); sweepDone.wait()
+                lock.lock(); first = Self.merge(ssdpAll, swept); lock.unlock()
+            } else {
+                lock.lock(); first = Self.merge(quickHits, sweepFinished ? swept : []); lock.unlock()
+            }
+            let tvs = Self.withNames(first)
             call.resolve(["tvs": tvs])
+            guard !quickHits.isEmpty else { return }
+
+            // Background: everything SSDP and the sweep found after we resolved.
+            ssdpDone.wait(); sweepDone.wait()
+            let known = Set(tvs.compactMap { $0["ip"] })
+            lock.lock(); let all = Self.merge(ssdpAll, swept); lock.unlock()
+            for tv in Self.withNames(all.filter { !known.contains($0["ip"] ?? "") }) {
+                self.notifyListeners("tvFound", data: tv)
+            }
         }
+    }
+
+    /// SSDP items win over sweep items for the same IP.
+    private static func merge(_ ssdp: [[String: String]], _ swept: [[String: String]]) -> [[String: String]] {
+        var byIp: [String: [String: String]] = [:]
+        for item in ssdp { if let ip = item["ip"] { byIp[ip] = item } }
+        for item in swept { if let ip = item["ip"], byIp[ip] == nil { byIp[ip] = item } }
+        return Array(byIp.values)
+    }
+
+    /// The sweep already read each TV's name; only SSDP hits need it, all at once.
+    private static func withNames(_ found: [[String: String]]) -> [[String: String]] {
+        let lock = NSLock()
+        var tvs = found
+        DispatchQueue.concurrentPerform(iterations: found.count) { i in
+            let ip = found[i]["ip"] ?? ""
+            let name: String? = found[i]["via"] == "http" ? nil : fetchName(ip: ip, timeout: 0.7)
+            lock.lock()
+            if let name {
+                tvs[i]["name"] = name
+            } else if (tvs[i]["name"] ?? "").isEmpty {
+                tvs[i]["name"] = "Roku TV"
+            }
+            lock.unlock()
+        }
+        return tvs.sorted { ($0["ip"] ?? "") < ($1["ip"] ?? "") }
     }
 
     /// Quick check: is this IP still a Roku? (saved-TV reconnect)
@@ -93,10 +133,12 @@ public class RokuDiscoverPlugin: CAPPlugin, CAPBridgedPlugin {
     // MARK: - SSDP M-SEARCH (roku:ecp)
     // Pattern aligned with msdrigg/Roam Shared/Backend/Discovery/SSDP/SSDPDiscovery.swift
 
-    /// stopEarly(found, lastNewAt): return before the deadline when it says so.
+    /// settle(found, lastNewAt): when it first says yes, onSettled gets the TVs so far;
+    /// listening still runs to the deadline and the full list is returned.
     private static func ssdpDiscover(
         timeout: TimeInterval,
-        stopEarly: (([[String: String]], Date) -> Bool)? = nil
+        settle: (([[String: String]], Date) -> Bool)? = nil,
+        onSettled: (([[String: String]]) -> Void)? = nil
     ) -> [[String: String]] {
         var found: [[String: String]] = []
         var seen = Set<String>()
@@ -130,8 +172,8 @@ public class RokuDiscoverPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         if bindOk != 0 { return [] }
 
-        // Short receive timeout when stopping early, so the quiet check runs often.
-        var tv = timeval(tv_sec: 0, tv_usec: stopEarly == nil ? 300_000 : 100_000)
+        // Short receive timeout when settling early, so the quiet check runs often.
+        var tv = timeval(tv_sec: 0, tv_usec: settle == nil ? 300_000 : 100_000)
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout.size(ofValue: tv)))
 
         // Official ECP discovery (Roku External Control API)
@@ -167,12 +209,16 @@ public class RokuDiscoverPlugin: CAPPlugin, CAPBridgedPlugin {
         let deadline = Date().addingTimeInterval(timeout)
         var nextResend = Date().addingTimeInterval(1.0)
         var lastNewAt = Date()
+        var didSettle = false
         var buf = [UInt8](repeating: 0, count: 16384)
         var from = sockaddr_in()
         var fromLen: socklen_t = socklen_t(MemoryLayout<sockaddr_in>.size)
 
         while Date() < deadline {
-            if let stopEarly, stopEarly(found, lastNewAt) { break }
+            if !didSettle, let settle, settle(found, lastNewAt) {
+                didSettle = true
+                onSettled?(found)
+            }
             if Date() >= nextResend {
                 sendMSearch()
                 nextResend = Date().addingTimeInterval(1.0)

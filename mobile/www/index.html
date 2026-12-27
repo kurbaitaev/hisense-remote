@@ -202,9 +202,27 @@ function discoverPlugin() {
 // First scan per launch is quick (returns ~0.5 s after SSDP answers); a repeat
 // "Find my TV again" waits for the full subnet sweep too, for TVs that answer late.
 let scannedOnce = false;
+// TVs from the last search, plus any that answered after it returned (tvFound events).
+let knownTvs = [];
+let lateListener = false;
+function addLateTv(t) {
+  if (!t?.ip || knownTvs.some((k) => k.ip === t.ip)) return;
+  const item = { ip: t.ip, name: t.name || "Roku TV", via: t.via || "ssdp" };
+  knownTvs.push(item);
+  if (!$("setup").classList.contains("hidden")) {
+    showList(knownTvs);
+    msg(`Found ${knownTvs.length} TVs — tap one`, "ok");
+  } else {
+    toast(`Also found ${item.name} — tap Change TV`, 2600);
+  }
+}
 async function nativeScan() {
   const plugin = discoverPlugin();
   if (!plugin?.scan) throw new Error("RokuDiscover plugin missing — rebuild the app");
+  if (!lateListener && plugin.addListener) {
+    lateListener = true;
+    plugin.addListener("tvFound", addLateTv);
+  }
   const res = await plugin.scan({ quick: !scannedOnce });
   scannedOnce = true;
   return (res.tvs || []).map((t) => ({
@@ -274,6 +292,7 @@ async function findMyTv(opts = {}) {
   busy = false;
   $("find-btn").disabled = false;
   $("find-btn").textContent = "Find my TV again";
+  knownTvs = list.slice();
   showList(list);
 
   if (list.length === 1) {
@@ -357,8 +376,8 @@ $("change").onclick = () => {
   $("setup").classList.remove("hidden");
   $("status").textContent = "Native discovery · like official apps";
   $("status").classList.remove("ok");
-  msg("");
-  showList([]);
+  msg(knownTvs.length > 1 ? `Found ${knownTvs.length} TVs — tap one` : "");
+  showList(knownTvs.length > 1 ? knownTvs : []);
 };
 
 // Auto-find on launch when native (Roam: discover as soon as you open the app)

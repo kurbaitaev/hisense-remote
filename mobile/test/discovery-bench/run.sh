@@ -8,7 +8,7 @@ D='"ssdp_port":19000,"dead_base":41000,"dead_n":254'
 one() { # name mock-json subnet-spec reps
   python3 mock.py "$2" > mock.out 2>&1 & M=$!
   for i in $(seq 50); do grep -q ready mock.out && break; sleep 0.2; done
-  for r in $(seq "$4"); do for m in old new; do echo "$1 $(./harness $m 19000 41000 "$3")"; done; done
+  for r in $(seq "$4"); do for m in old new; do ./harness $m 19000 41000 "$3" | sed "s|^|$1 |"; done; done
   kill $M 2>/dev/null; wait $M 2>/dev/null; rm -f mock.out
 }
 one one_tv_answers_ssdp "{\"tvs\":[{\"port\":18061,\"ssdp_delay\":0.05,\"name\":\"A\"}],$D}" "150:18061" 3
