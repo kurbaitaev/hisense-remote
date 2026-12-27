@@ -22,32 +22,53 @@ public class RokuDiscoverPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "probe", returnType: CAPPluginReturnPromise),
     ]
 
-    /// Full network scan (SSDP + subnet HTTP).
+    /// Network scan: SSDP and the subnet HTTP sweep run at the same time.
+    /// quick (default): once SSDP has answered and no new TV has answered for
+    /// 0.5 s, return without waiting for the sweep (about 0.7 s instead of 6 s).
+    /// quick=false: wait for both, to catch a TV that answers SSDP late or not at all.
+    /// If SSDP stays silent (multicast blocked), the sweep result is used either way.
     @objc func scan(_ call: CAPPluginCall) {
+        let quick = call.getBool("quick") ?? true
         DispatchQueue.global(qos: .userInitiated).async {
+            let start = Date()
+            let lock = NSLock()
+            var swept: [[String: String]] = []
+            let sweepDone = DispatchSemaphore(value: 0)
+
+            // HTTP subnet sweep (multicast can miss on some routers), in parallel with SSDP
+            DispatchQueue.global(qos: .userInitiated).async {
+                let items = Self.subnetScan(timeoutPerHost: 0.35)
+                lock.lock(); swept = items; lock.unlock()
+                sweepDone.signal()
+            }
+
+            // SSDP — how Roam / official apps find Rokus
+            let ssdp = Self.ssdpDiscover(timeout: 3.5, stopEarly: quick ? { found, lastNewAt in
+                !found.isEmpty
+                    && Date().timeIntervalSince(lastNewAt) >= 0.5
+                    && Date().timeIntervalSince(start) >= 0.6
+            } : nil)
+            if ssdp.isEmpty || !quick { sweepDone.wait() }
+
             var byIp: [String: [String: String]] = [:]
+            for item in ssdp { if let ip = item["ip"] { byIp[ip] = item } }
+            lock.lock()
+            for item in swept { if let ip = item["ip"], byIp[ip] == nil { byIp[ip] = item } }
+            lock.unlock()
 
-            // 1) SSDP — how Roam / official apps find Rokus
-            for item in Self.ssdpDiscover(timeout: 3.5) {
-                if let ip = item["ip"] { byIp[ip] = item }
-            }
-
-            // 2) HTTP subnet always merges (multicast can miss on some routers)
-            for item in Self.subnetScan(timeoutPerHost: 0.35) {
-                if let ip = item["ip"], byIp[ip] == nil {
-                    byIp[ip] = item
+            // The sweep already read each TV's name; only SSDP hits need it, all at once.
+            let found = Array(byIp.values)
+            var tvs = found
+            DispatchQueue.concurrentPerform(iterations: found.count) { i in
+                let ip = found[i]["ip"] ?? ""
+                let name: String? = found[i]["via"] == "http" ? nil : Self.fetchName(ip: ip, timeout: 0.7)
+                lock.lock()
+                if let name {
+                    tvs[i]["name"] = name
+                } else if (tvs[i]["name"] ?? "").isEmpty {
+                    tvs[i]["name"] = "Roku TV"
                 }
-            }
-
-            var tvs = Array(byIp.values).map { item -> [String: String] in
-                var copy = item
-                let ip = copy["ip"] ?? ""
-                if let name = Self.fetchName(ip: ip, timeout: 0.7) {
-                    copy["name"] = name
-                } else if (copy["name"] ?? "").isEmpty || copy["name"] == "Roku TV" {
-                    copy["name"] = copy["name"] ?? "Roku TV"
-                }
-                return copy
+                lock.unlock()
             }
             tvs.sort { ($0["ip"] ?? "") < ($1["ip"] ?? "") }
             call.resolve(["tvs": tvs])
@@ -72,7 +93,11 @@ public class RokuDiscoverPlugin: CAPPlugin, CAPBridgedPlugin {
     // MARK: - SSDP M-SEARCH (roku:ecp)
     // Pattern aligned with msdrigg/Roam Shared/Backend/Discovery/SSDP/SSDPDiscovery.swift
 
-    private static func ssdpDiscover(timeout: TimeInterval) -> [[String: String]] {
+    /// stopEarly(found, lastNewAt): return before the deadline when it says so.
+    private static func ssdpDiscover(
+        timeout: TimeInterval,
+        stopEarly: (([[String: String]], Date) -> Bool)? = nil
+    ) -> [[String: String]] {
         var found: [[String: String]] = []
         var seen = Set<String>()
 
@@ -105,7 +130,8 @@ public class RokuDiscoverPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         if bindOk != 0 { return [] }
 
-        var tv = timeval(tv_sec: 0, tv_usec: 300_000)
+        // Short receive timeout when stopping early, so the quiet check runs often.
+        var tv = timeval(tv_sec: 0, tv_usec: stopEarly == nil ? 300_000 : 100_000)
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout.size(ofValue: tv)))
 
         // Official ECP discovery (Roku External Control API)
@@ -140,11 +166,13 @@ public class RokuDiscoverPlugin: CAPPlugin, CAPBridgedPlugin {
 
         let deadline = Date().addingTimeInterval(timeout)
         var nextResend = Date().addingTimeInterval(1.0)
+        var lastNewAt = Date()
         var buf = [UInt8](repeating: 0, count: 16384)
         var from = sockaddr_in()
         var fromLen: socklen_t = socklen_t(MemoryLayout<sockaddr_in>.size)
 
         while Date() < deadline {
+            if let stopEarly, stopEarly(found, lastNewAt) { break }
             if Date() >= nextResend {
                 sendMSearch()
                 nextResend = Date().addingTimeInterval(1.0)
@@ -180,6 +208,7 @@ public class RokuDiscoverPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             guard let ip, !seen.contains(ip) else { continue }
             seen.insert(ip)
+            lastNewAt = Date()
             found.append(["ip": ip, "name": "Roku TV", "via": "ssdp"])
         }
         return found

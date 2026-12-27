@@ -199,10 +199,14 @@ function discoverPlugin() {
 }
 
 /** Official-style discovery via native SSDP plugin (Roam / RoMote pattern) */
+// First scan per launch is quick (returns ~0.5 s after SSDP answers); a repeat
+// "Find my TV again" waits for the full subnet sweep too, for TVs that answer late.
+let scannedOnce = false;
 async function nativeScan() {
   const plugin = discoverPlugin();
   if (!plugin?.scan) throw new Error("RokuDiscover plugin missing — rebuild the app");
-  const res = await plugin.scan();
+  const res = await plugin.scan({ quick: !scannedOnce });
+  scannedOnce = true;
   return (res.tvs || []).map((t) => ({
     ip: t.ip,
     name: t.name || "Roku TV",
