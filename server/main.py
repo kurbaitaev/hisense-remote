@@ -47,6 +47,23 @@ def save_config(data: dict[str, Any]) -> None:
     CONFIG_PATH.write_text(json.dumps(data, indent=2))
 
 
+_vidaa_lock: asyncio.Lock | None = None
+
+
+async def vidaa_call(fn, *args):
+    """Run a blocking VIDAA (paho MQTT) call off the event loop.
+
+    The calls wait up to 5 s for the TV; run inline they froze every other request
+    (static files, Roku keys, /health) for that long. One at a time, as before,
+    because VidaaTvClient keeps one pending reply per topic.
+    """
+    global _vidaa_lock
+    if _vidaa_lock is None:
+        _vidaa_lock = asyncio.Lock()
+    async with _vidaa_lock:
+        return await asyncio.to_thread(fn, *args)
+
+
 def get_vidaa() -> VidaaTvClient:
     if vidaa_client is None:
         raise HTTPException(400, "Not connected. Set your TV IP first.")
@@ -310,13 +327,18 @@ async def connect_tv(req: ConnectRequest):
     if platform == "vidaa":
         if vidaa_client is not None:
             try:
-                vidaa_client.disconnect()
+                await vidaa_call(vidaa_client.disconnect)
             except Exception:
                 pass
         client = VidaaTvClient(host, use_ssl=req.use_ssl if detection["use_ssl"] is not None else True)
         try:
-            client.connect()
+            await vidaa_call(client.connect)
         except Exception as exc:
+            # Stop paho's network thread, or every failed connect leaks a thread + socket.
+            try:
+                await vidaa_call(client.disconnect)
+            except Exception:
+                pass
             raise HTTPException(502, f"MQTT connection failed: {exc}") from exc
         vidaa_client = client
 
@@ -356,7 +378,7 @@ async def start_auth():
     if config.get("platform") != "vidaa":
         return {"message": "Roku TVs do not require pairing."}
     client = get_vidaa()
-    client.start_authorization()
+    await vidaa_call(client.start_authorization)
     return {"message": "Enter the 4-digit code shown on your TV."}
 
 
@@ -365,7 +387,7 @@ async def verify_auth(req: AuthRequest):
     if config.get("platform") != "vidaa":
         return {"message": "Roku TVs do not require pairing."}
     client = get_vidaa()
-    client.send_auth_code(req.code)
+    await vidaa_call(client.send_auth_code, req.code)
     return {"message": "Authorization code sent."}
 
 
@@ -395,7 +417,7 @@ async def send_key(req: KeyRequest):
                 raise HTTPException(502, str(exc)) from exc
     else:
         client = get_vidaa()
-        client.send_key(req.key)
+        await vidaa_call(client.send_key, req.key)
 
     return {"ok": True, "key": req.key}
 
@@ -406,7 +428,7 @@ async def get_volume():
     if platform == "roku":
         return {"note": "Roku volume is typically controlled via TV/AVR, not ECP."}
     client = get_vidaa()
-    volume = client.get_volume()
+    volume = await vidaa_call(client.get_volume)
     if volume is None:
         raise HTTPException(504, "No volume response from TV.")
     return volume
@@ -417,7 +439,7 @@ async def set_volume(req: VolumeRequest):
     if config.get("platform") != "vidaa":
         raise HTTPException(400, "Volume control only available on VIDAA TVs.")
     client = get_vidaa()
-    client.set_volume(req.level)
+    await vidaa_call(client.set_volume, req.level)
     return {"level": req.level}
 
 
@@ -426,7 +448,7 @@ async def get_sources():
     if config.get("platform") != "vidaa":
         raise HTTPException(400, "Source list only available on VIDAA TVs.")
     client = get_vidaa()
-    return client.get_sources()
+    return await vidaa_call(client.get_sources)
 
 
 @app.post("/api/source")
@@ -434,7 +456,7 @@ async def set_source(req: SourceRequest):
     if config.get("platform") != "vidaa":
         raise HTTPException(400, "Source switching only available on VIDAA TVs.")
     client = get_vidaa()
-    client.set_source(req.source_id, req.source_name)
+    await vidaa_call(client.set_source, req.source_id, req.source_name)
     return {"source_id": req.source_id}
 
 
@@ -447,7 +469,7 @@ async def get_state():
         roku = RokuTvClient(host)
         return await roku.get_active_app()
     client = get_vidaa()
-    state = client.get_tv_state()
+    state = await vidaa_call(client.get_tv_state)
     if state is None:
         raise HTTPException(504, "No state response from TV.")
     return state
@@ -800,7 +822,7 @@ async def launch_app(req: AppRequest):
         if app_name not in url_map:
             raise HTTPException(400, f"Unknown app: {app_name}")
         name, url = url_map[app_name]
-        client.launch_app(name, url)
+        await vidaa_call(client.launch_app, name, url)
 
     return {"app": app_name}
 
