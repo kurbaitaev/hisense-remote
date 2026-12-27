@@ -116,6 +116,7 @@ async def discover_tvs(
     *,
     platform: str = "auto",
     timeout: float = 4.0,
+    saved_reachable: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Discover TVs on the local network."""
     found: list[dict[str, Any]] = []
@@ -130,35 +131,34 @@ async def discover_tvs(
 
     if platform in ("auto", "roku"):
         saved_host = _load_saved_roku_host()
-        saved_device = await _probe_saved_roku(saved_host)
+        if saved_reachable is None:
+            saved_device = await _probe_saved_roku(saved_host)
+        elif saved_reachable and saved_host:
+            saved_device = await _describe_roku(saved_host)
+        else:
+            saved_device = None
         if saved_device:
             merge([saved_device])
             return found
 
-        # Method 1: SSDP (Roku's primary discovery protocol)
-        try:
-            from server.roku_ssdp import discover_roku_ssdp
+        # SSDP (Roku's primary discovery protocol), mDNS and the ARP-table
+        # candidates run at the same time: ~3.5 s total instead of ~8.5 s in a row.
+        from server.roku_ssdp import discover_roku_ssdp
 
-            ssdp_devices = await asyncio.to_thread(discover_roku_ssdp, min(timeout, 3.5))
-        except Exception:
-            ssdp_devices = []
+        async def safe(coro) -> list[dict[str, Any]]:
+            try:
+                return await coro
+            except Exception:
+                return []
+
+        ssdp_devices, mdns_devices, arp_devices = await asyncio.gather(
+            safe(asyncio.to_thread(discover_roku_ssdp, min(timeout, 3.5))),
+            safe(asyncio.to_thread(discover_roku_mdns, min(timeout, 3.5))),
+            safe(_probe_arp_candidates()),
+        )
         merge(ssdp_devices)
-        if found:
-            return found
-
-        # Method 2: mDNS
-        try:
-            mdns_devices = await asyncio.to_thread(
-                discover_roku_mdns, min(timeout, 3.5)
-            )
-        except Exception:
-            mdns_devices = []
         merge(mdns_devices)
-        if found:
-            return found
-
-        # Method 3: probe ARP table candidates (fast, no full subnet scan)
-        merge(await _probe_arp_candidates())
+        merge(arp_devices)
         if found:
             return found
 
@@ -181,7 +181,10 @@ async def discover_tvs_with_diagnostics(
     if saved_host:
         saved_reachable = await probe_roku(saved_host, timeout=2.5)
 
-    tvs = await discover_tvs(platform=platform, timeout=timeout)
+    # Pass the answer on so the saved TV is not probed a second time (2.5 s when off).
+    tvs = await discover_tvs(
+        platform=platform, timeout=timeout, saved_reachable=saved_reachable
+    )
 
     # If full scan missed it, still surface a reachable saved host.
     if not tvs and saved_host and saved_reachable:
@@ -208,7 +211,8 @@ async def _probe_arp_candidates() -> list[dict[str, Any]]:
         candidates.insert(0, saved)
 
     devices: list[dict[str, Any]] = []
-    sem = asyncio.Semaphore(16)
+    # One round (<= 1.5 s) so it fits inside the 3.5 s SSDP listen it now runs beside.
+    sem = asyncio.Semaphore(64)
 
     async def check(ip: str) -> None:
         async with sem:
@@ -329,9 +333,13 @@ def _subnet_prefixes() -> list[str]:
             seen.add(prefix)
             prefixes.append(prefix)
 
-    for ip in _get_local_ips():
+    local_ips = _get_local_ips()
+    for ip in local_ips:
         add_prefix(ip)
     add_prefix(_load_saved_roku_host())
-    for prefix in COMMON_SUBNETS:
-        add_prefix(prefix)
+    # Guesses only help when route detection found no LAN address at all; with a
+    # known address they added 4 extra /24s (~1,000 probes, ~20 s) to every miss.
+    if not local_ips:
+        for prefix in COMMON_SUBNETS:
+            add_prefix(prefix)
     return prefixes
